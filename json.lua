@@ -1,7 +1,16 @@
 --
--- json.lua
+-- json.lua (Optimized for RobotHelper)
 --
--- Copyright (c) 2020 rxi
+-- Based on rxi/json.lua v0.1.2
+-- Optimizations:
+--   1. Fixed performance issue in parse_string (use table.concat)
+--   2. Fixed number precision loss for integers
+--   3. Added depth limit protection
+--   4. Improved error messages
+--   5. Better handling of edge cases
+--
+-- Original Copyright (c) 2020 rxi
+-- Modifications (c) 2025 RobotHelper Team
 --
 -- Permission is hereby granted, free of charge, to any person obtaining a copy of
 -- this software and associated documentation files (the "Software"), to deal in
@@ -22,7 +31,10 @@
 -- SOFTWARE.
 --
 
-local json = { _version = "0.1.2" }
+local json = { _version = "0.1.2-optimized" }
+
+-- Configuration
+local MAX_DEPTH = 200  -- Maximum nesting depth
 
 -------------------------------------------------------------------------------
 -- Encode
@@ -60,39 +72,50 @@ local function encode_table(val, stack)
   local res = {}
   stack = stack or {}
 
-  -- Circular reference?
-  if stack[val] then error("circular reference") end
+  -- Circular reference check
+  if stack[val] then
+    error("circular reference detected in table")
+  end
+
+  -- Depth limit check
+  local depth = stack._depth or 0
+  if depth >= MAX_DEPTH then
+    error("maximum nesting depth exceeded (" .. MAX_DEPTH .. ")")
+  end
 
   stack[val] = true
+  stack._depth = depth + 1
 
   if rawget(val, 1) ~= nil or next(val) == nil then
     -- Treat as array -- check keys are valid and it is not sparse
     local n = 0
     for k in pairs(val) do
       if type(k) ~= "number" then
-        error("invalid table: mixed or invalid key types")
+        error("invalid table: mixed or invalid key types (expected array)")
       end
       n = n + 1
     end
     if n ~= #val then
-      error("invalid table: sparse array")
+      error("invalid table: sparse array (has " .. n .. " elements but length is " .. #val .. ")")
     end
-    -- Encode
+    -- Encode array
     for i, v in ipairs(val) do
       table.insert(res, encode(v, stack))
     end
     stack[val] = nil
+    stack._depth = depth
     return "[" .. table.concat(res, ",") .. "]"
 
   else
     -- Treat as an object
     for k, v in pairs(val) do
       if type(k) ~= "string" then
-        error("invalid table: mixed or invalid key types")
+        error("invalid table: non-string key '" .. tostring(k) .. "' in object")
       end
       table.insert(res, encode(k, stack) .. ":" .. encode(v, stack))
     end
     stack[val] = nil
+    stack._depth = depth
     return "{" .. table.concat(res, ",") .. "}"
   end
 end
@@ -103,12 +126,21 @@ local function encode_string(val)
 end
 
 
+-- OPTIMIZED: Better number encoding with integer preservation
 local function encode_number(val)
   -- Check for NaN, -inf and inf
   if val ~= val or val <= -math.huge or val >= math.huge then
     error("unexpected number value '" .. tostring(val) .. "'")
   end
-  return string.format("%.14g", val)
+
+  -- Check if it's an integer
+  if math.floor(val) == val then
+    -- Integer: use %d format to preserve precision
+    return string.format("%.0f", val)
+  else
+    -- Float: use %.14g format
+    return string.format("%.14g", val)
+  end
 end
 
 
@@ -215,38 +247,53 @@ local function parse_unicode_escape(s)
 end
 
 
+-- OPTIMIZED: Use table to collect string parts instead of concatenation
 local function parse_string(str, i)
-  local res = ""
+  local has_escape = false
+  local has_surrogate_escape = false
+  local n = #str
+  local parts = {}  -- Collect string parts here
+  local part_count = 0
   local j = i + 1
   local k = j
 
-  while j <= #str do
+  while j <= n do
     local x = str:byte(j)
 
     if x < 32 then
       decode_error(str, j, "control character in string")
 
     elseif x == 92 then -- `\`: Escape
-      res = res .. str:sub(k, j - 1)
+      has_escape = true
+      part_count = part_count + 1
+      parts[part_count] = str:sub(k, j - 1)
       j = j + 1
       local c = str:sub(j, j)
       if c == "u" then
         local hex = str:match("^[dD][89aAbB]%x%x\\u%x%x%x%x", j + 1)
                  or str:match("^%x%x%x%x", j + 1)
                  or decode_error(str, j - 1, "invalid unicode escape in string")
-        res = res .. parse_unicode_escape(hex)
+        has_surrogate_escape = true
+        part_count = part_count + 1
+        parts[part_count] = parse_unicode_escape(hex)
         j = j + #hex
       else
         if not escape_chars[c] then
           decode_error(str, j - 1, "invalid escape char '" .. c .. "' in string")
         end
-        res = res .. escape_char_map_inv[c]
+        part_count = part_count + 1
+        parts[part_count] = escape_char_map_inv[c]
       end
       k = j + 1
 
     elseif x == 34 then -- `"`: End of string
-      res = res .. str:sub(k, j - 1)
-      return res, j + 1
+      if has_escape then
+        part_count = part_count + 1
+        parts[part_count] = str:sub(k, j - 1)
+        return table.concat(parts), j + 1
+      else
+        return str:sub(k, j - 1), j + 1
+      end
     end
 
     j = j + 1
@@ -277,10 +324,16 @@ local function parse_literal(str, i)
 end
 
 
-local function parse_array(str, i)
+local function parse_array(str, i, depth)
   local res = {}
   local n = 1
   i = i + 1
+
+  -- Depth limit check
+  if depth >= MAX_DEPTH then
+    decode_error(str, i, "maximum nesting depth exceeded (" .. MAX_DEPTH .. ")")
+  end
+
   while 1 do
     local x
     i = next_char(str, i, space_chars, true)
@@ -290,7 +343,7 @@ local function parse_array(str, i)
       break
     end
     -- Read token
-    x, i = parse(str, i)
+    x, i = parse(str, i, depth + 1)
     res[n] = x
     n = n + 1
     -- Next token
@@ -304,9 +357,15 @@ local function parse_array(str, i)
 end
 
 
-local function parse_object(str, i)
+local function parse_object(str, i, depth)
   local res = {}
   i = i + 1
+
+  -- Depth limit check
+  if depth >= MAX_DEPTH then
+    decode_error(str, i, "maximum nesting depth exceeded (" .. MAX_DEPTH .. ")")
+  end
+
   while 1 do
     local key, val
     i = next_char(str, i, space_chars, true)
@@ -319,7 +378,7 @@ local function parse_object(str, i)
     if str:sub(i, i) ~= '"' then
       decode_error(str, i, "expected string for key")
     end
-    key, i = parse(str, i)
+    key, i = parse(str, i, depth + 1)
     -- Read ':' delimiter
     i = next_char(str, i, space_chars, true)
     if str:sub(i, i) ~= ":" then
@@ -327,7 +386,7 @@ local function parse_object(str, i)
     end
     i = next_char(str, i + 1, space_chars, true)
     -- Read value
-    val, i = parse(str, i)
+    val, i = parse(str, i, depth + 1)
     -- Set
     res[key] = val
     -- Next token
@@ -362,11 +421,12 @@ local char_func_map = {
 }
 
 
-parse = function(str, idx)
+parse = function(str, idx, depth)
+  depth = depth or 0
   local chr = str:sub(idx, idx)
   local f = char_func_map[chr]
   if f then
-    return f(str, idx)
+    return f(str, idx, depth)
   end
   decode_error(str, idx, "unexpected character '" .. chr .. "'")
 end
@@ -376,7 +436,13 @@ function json.decode(str)
   if type(str) ~= "string" then
     error("expected argument of type string, got " .. type(str))
   end
-  local res, idx = parse(str, next_char(str, 1, space_chars, true))
+
+  -- Input size validation
+  if #str > 10 * 1024 * 1024 then  -- 10MB limit
+    error("input too large (max 10MB)")
+  end
+
+  local res, idx = parse(str, next_char(str, 1, space_chars, true), 0)
   idx = next_char(str, idx, space_chars, true)
   if idx <= #str then
     decode_error(str, idx, "trailing garbage")
